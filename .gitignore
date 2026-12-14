@@ -5,3 +5,7 @@ dist/
 .DS_Store
 *.log
 docs/
+
+.env.*
+.envrc
+*.db*

@@ -1,25 +1,18 @@
-# Contributing
+# Development
 
-## Local development setup
+Use Bun 1.4.5. Run checks from the repository root.
 
-```bash
-git clone git@github.com:interstella-5555/discord-mcp.git
-cd discord-mcp
-bun install
-claude mcp add discord -s user -e DISCORD_TOKEN=your_token_here -- bun src/index.ts
+```sh
+bun install --frozen-lockfile --ignore-scripts
+bun run typecheck
+bun test
+bun run build
+TEST_BUILD=1 bun test
+bun audit
 ```
 
-## Testing with MCP Inspector
+The tests use synthetic Discord data and temporary databases. The stdio test launches the compiled entry point when TEST_BUILD is set. Both test runs discover files under tests only.
 
-The [MCP Inspector](https://modelcontextprotocol.io/docs/tools/inspector) lets you test tools interactively in a browser UI.
+For manual checks, provide DISCORD_BOT_TOKEN via the environment and run `bun run inspector`. The Inspector starts the server with Bun. Choose a test guild where the bot can read message history. Check an empty channel, a channel with multiple pages of pins and a channel the bot cannot read. Inspect structured results and verify that failures do not contain raw HTTP response bodies.
 
-```bash
-DISCORD_TOKEN=your_token \
-  bunx --bun @modelcontextprotocol/inspector bun src/index.ts
-```
-
-This opens a browser UI where you can:
-- See all registered tools
-- Call any tool with custom inputs
-- View formatted responses
-- Monitor server logs
+Use a separate temporary HOME and a test-only DISCORD_STORAGE_KEY for manual storage tests. Do not use real credentials in fixtures, screenshots, pull requests or logs.

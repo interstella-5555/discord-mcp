@@ -1,166 +1,180 @@
-import { describe, it, expect, beforeEach, afterEach, vi, mock } from "bun:test";
-import { DiscordClient } from "../src/discord.js";
-import { Logger } from "../src/logger.js";
-import { Throttle } from "../src/throttle.js";
-import { Cache } from "../src/cache.js";
+import { afterEach, beforeEach, test, expect } from "bun:test";
 import { randomBytes } from "node:crypto";
-import { rmSync } from "node:fs";
-import { join } from "node:path";
+import { DiscordClient, configuration } from "../src/discord.js";
+import { temp, files, msg } from "./helpers.js";
+import { user } from "../src/types.js";
+import { z } from "zod";
+const initial = process.env.DISCORD_STORAGE_KEY;
+beforeEach(() => {
+  process.env.DISCORD_STORAGE_KEY = randomBytes(32).toString("hex");
+});
+afterEach(() => {
+  if (initial === undefined) delete process.env.DISCORD_STORAGE_KEY;
+  else process.env.DISCORD_STORAGE_KEY = initial;
+});
+const signal = new AbortController().signal;
+const me = { username: "privateName", id: "111" };
+const profile = (id: string) => Response.json({ ...me, id });
 
-// Mock global fetch
-const mockFetch = vi.fn();
-const originalFetch = globalThis.fetch;
-globalThis.fetch = mockFetch as unknown as typeof fetch;
-
-describe("DiscordClient", () => {
-  let client: DiscordClient;
-  let tmpDir: string;
-  let throttle: Throttle;
-  let cache: Cache;
-
-  beforeEach(async () => {
-    vi.clearAllMocks();
-    tmpDir = join("/tmp", `discord-test-${randomBytes(8).toString("hex")}`);
-    const logger = await Logger.create();
-    throttle = new Throttle(join(tmpDir, "throttle.db"));
-    cache = new Cache(join(tmpDir, "cache.db"));
-    client = new DiscordClient("test-token", logger, throttle, cache);
+test("existing personal installations keep working and bot credentials take priority", () => {
+  expect(configuration({ DISCORD_TOKEN: "old" })).toMatchObject({ mode: "user", legacy: true });
+  expect(configuration({ DISCORD_TOKEN: "old", DISCORD_BOT_TOKEN: "new" })).toMatchObject({
+    mode: "bot",
+    token: "new",
+    legacy: false,
   });
+  expect(() => configuration({ DISCORD_AUTH_MODE: "bot", DISCORD_TOKEN: "old" })).toThrow(
+    "DISCORD_BOT_TOKEN",
+  );
+  expect(configuration({ DISCORD_AUTH_MODE: "user", DISCORD_TOKEN: "old" }).mode).toBe("user");
+  expect(() => configuration({ DISCORD_AUTH_MODE: "wrong" })).toThrow();
+});
 
-  afterEach(() => {
-    cache.close();
-    throttle.close();
-    rmSync(tmpDir, { recursive: true, force: true });
-  });
+test("rotated tokens share verified history, other accounts and invalid tokens cannot read it", async () => {
+  const dir = temp();
+  for (const [token, id, n] of [
+    ["one", "111", 0],
+    ["another", "222", 0],
+    ["rotated", "111", 1],
+  ] as const) {
+    const c = new DiscordClient("user", token, async () => profile(id), dir, 0);
+    const cache = await c.archive(signal);
+    expect(cache.messageCount()).toBe(n);
+    if (token === "one") cache.set("/messages", [msg], 50000);
+    c.close();
+  }
+  const rejected = new DiscordClient("user", "bad", async () => new Response(null, { status: 401 }), dir, 0);
+  await expect(rejected.archive(signal)).rejects.toThrow("401");
+  rejected.close();
+  expect(files(dir).includes("privateName")).toBeFalse();
+});
 
-  describe("throttle", () => {
-    it("enforces minimum delay between requests", async () => {
-      mockFetch.mockResolvedValue({
-        ok: true,
-        status: 200,
-        headers: new Headers(),
-        text: async () => JSON.stringify({ id: "1" }),
-      });
+test("same numeric ID has a separate bot archive", async () => {
+  const dir = temp();
+  const c = new DiscordClient("user", "test", async () => profile("111"), dir, 0);
+  (await c.archive(signal)).set("/messages", [msg], 50000);
+  c.close();
+  const b = new DiscordClient(
+    "bot",
+    "test",
+    async (_, opts) => {
+      expect(new Headers(opts.headers).get("authorization")).toBe("Bot test");
+      return Response.json({ ...me, bot: true });
+    },
+    dir,
+    0,
+  );
+  expect((await b.archive(signal)).messageCount()).toBe(0);
+  b.close();
+});
 
-      const start = Date.now();
-      await client.request("GET", "/users/@me", { tool: "get_me" });
-      await client.request("GET", "/users/@me", { tool: "get_me" });
-      const elapsed = Date.now() - start;
+test("one request for concurrent identical reads and subsequent cache hits", async () => {
+  let calls = 0;
+  const c = new DiscordClient(
+    "user",
+    "test",
+    async () => {
+      calls++;
+      return profile("111");
+    },
+    temp(),
+    0,
+  );
+  await Promise.all([1, 2, 3].map(() => c.get("/users/111", user, signal)));
+  await c.get("/users/111", user, signal);
+  expect(calls).toBe(2);
+  c.close();
+});
 
-      // Second request should have waited at least 3s (min jitter)
-      expect(elapsed).toBeGreaterThanOrEqual(2900);
-    }, 15000);
+test("429 respects retry-after even without JSON and succeeds", async () => {
+  let calls = 0;
+  const c = new DiscordClient(
+    "user",
+    "test",
+    async () =>
+      ++calls === 1
+        ? new Response("slow", { status: 429, headers: { "retry-after": "0.05" } })
+        : profile("111"),
+    temp(),
+    0,
+  );
+  const start = Date.now();
+  await c.archive(signal);
+  expect(Date.now() - start).toBeGreaterThanOrEqual(45);
+  expect(calls).toBe(2);
+  c.close();
+});
 
-    it("serializes concurrent requests through the queue", async () => {
-      mockFetch.mockResolvedValue({
-        ok: true,
-        status: 200,
-        headers: new Headers(),
-        text: async () => JSON.stringify({ id: "1" }),
-      });
+test("three rate-limited attempts produce a sanitized error", async () => {
+  let calls = 0;
+  const c = new DiscordClient(
+    "user",
+    "test",
+    async () => {
+      calls++;
+      return Response.json({ message: "private", retry_after: 0.001 }, { status: 429 });
+    },
+    temp(),
+    0,
+  );
+  await expect(c.archive(signal)).rejects.toThrow(/^Discord HTTP 429$/);
+  expect(calls).toBe(3);
+  c.close();
+});
 
-      // Fire 3 requests concurrently
-      const start = Date.now();
-      await Promise.all([
-        client.request("GET", "/a", { tool: "t1" }),
-        client.request("GET", "/b", { tool: "t2" }),
-        client.request("GET", "/c", { tool: "t3" }),
-      ]);
-      const elapsed = Date.now() - start;
+test("unexpected HTTP body and malformed JSON never become cache hits", async () => {
+  const responses = [
+    profile("111"),
+    new Response("private"),
+    Response.json({ private: true }),
+    profile("111"),
+  ];
+  const c = new DiscordClient("user", "test", async () => responses.shift()!, temp(), 0);
+  for (let i = 0; i < 2; i++)
+    await expect(c.get("/users/111", user, signal)).rejects.toThrow("Invalid Discord");
+  expect(await c.get("/users/111", user, signal)).toEqual(me);
+  c.close();
+});
 
-      expect(mockFetch).toHaveBeenCalledTimes(3);
+test("queued cancellation stops fetch", async () => {
+  let calls = 0;
+  const c = new DiscordClient(
+    "user",
+    "test",
+    async () => {
+      calls++;
+      return profile("111");
+    },
+    temp(),
+    80,
+  );
+  await c.archive(signal);
+  const ctrl = new AbortController();
+  const pending = c.get("/users/111", user, ctrl.signal);
+  await Bun.sleep(5);
+  ctrl.abort();
+  await expect(pending).rejects.toThrow();
+  await Bun.sleep(90);
+  expect(calls).toBe(1);
+  c.close();
+});
 
-      // 3 requests with throttle(3s) + jitter(0-4s) each:
-      // minimum total ≈ 0 + 3s + 3s = 6s (first is immediate, 2 intervals)
-      expect(elapsed).toBeGreaterThanOrEqual(5900);
-    }, 30000);
-  });
-
-  describe("cache", () => {
-    it("caches responses with TTL", async () => {
-      mockFetch.mockResolvedValue({
-        ok: true,
-        status: 200,
-        headers: new Headers(),
-        text: async () => JSON.stringify({ id: "1", username: "test" }),
-      });
-
-      const r1 = await client.request("GET", "/users/@me", {
-        tool: "get_me",
-        cacheTtl: 60_000,
-      });
-      const r2 = await client.request("GET", "/users/@me", {
-        tool: "get_me",
-        cacheTtl: 60_000,
-      });
-
-      expect(mockFetch).toHaveBeenCalledOnce();
-      expect(r1).toEqual(r2);
-    }, 15000);
-
-    it("does not cache when cacheTtl is not set", async () => {
-      mockFetch.mockResolvedValue({
-        ok: true,
-        status: 200,
-        headers: new Headers(),
-        text: async () => JSON.stringify([]),
-      });
-
-      await client.request("GET", "/channels/1/messages", {
-        tool: "read_messages",
-      });
-      await client.request("GET", "/channels/1/messages", {
-        tool: "read_messages",
-      });
-
-      expect(mockFetch).toHaveBeenCalledTimes(2);
-    }, 30000);
-  });
-
-  describe("retry on 429", () => {
-    it("retries with retry_after delay", async () => {
-      mockFetch
-        .mockResolvedValueOnce({
-          ok: false,
-          status: 429,
-          headers: new Headers({
-            "retry-after": "1",
-            "x-ratelimit-remaining": "0",
-            "x-ratelimit-reset-after": "1",
-          }),
-          text: async () =>
-            JSON.stringify({
-              retry_after: 1,
-              global: false,
-              message: "You are being rate limited.",
-            }),
-        })
-        .mockResolvedValueOnce({
-          ok: true,
-          status: 200,
-          headers: new Headers(),
-          text: async () => JSON.stringify({ id: "1" }),
-        });
-
-      const result = await client.request("GET", "/users/@me", {
-        tool: "get_me",
-      });
-      expect(result).toEqual({ id: "1" });
-      expect(mockFetch).toHaveBeenCalledTimes(2);
-    }, 15000);
-
-    it("throws after max retries exceeded", async () => {
-      mockFetch.mockResolvedValue({
-        ok: false,
-        status: 429,
-        headers: new Headers({ "retry-after": "1" }),
-        text: async () =>
-          JSON.stringify({ retry_after: 1, global: false }),
-      });
-
-      await expect(
-        client.request("GET", "/users/@me", { tool: "get_me" })
-      ).rejects.toThrow("Rate limited");
-    }, 60000);
-  });
+test("single caller cancellation leaves the second caller active", async () => {
+  const c = new DiscordClient(
+    "user",
+    "test",
+    async () => {
+      await Bun.sleep(20);
+      return profile("111");
+    },
+    temp(),
+    0,
+  );
+  const ctrl = new AbortController();
+  const a = c.get("/a", z.object({ id: z.string() }), ctrl.signal);
+  const b = c.get("/a", z.object({ id: z.string() }), signal);
+  ctrl.abort();
+  await expect(a).rejects.toThrow();
+  expect(await b).toEqual({ id: "111" });
+  c.close();
 });

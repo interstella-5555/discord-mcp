@@ -1,5 +1,11 @@
 import { describe, test, expect } from "bun:test";
-import { stripMessages, stripSearchResults, stripDMList, stripUserResponse, stripGuilds } from "./strip.js";
+import {
+  stripMessages,
+  stripSearchResults,
+  stripDMList,
+  stripUserResponse,
+  stripGuilds,
+} from "../src/strip.js";
 
 // Minimal Discord API message fixture
 function makeMessage(overrides: Record<string, unknown> = {}): Record<string, unknown> {
@@ -104,7 +110,10 @@ describe("stripMessages", () => {
   });
 
   test("keeps edited_timestamp when set", () => {
-    const result = stripMessages([makeMessage({ edited_timestamp: "2026-03-11T10:00:00.000Z" })]) as Record<string, unknown>[];
+    const result = stripMessages([makeMessage({ edited_timestamp: "2026-03-11T10:00:00.000Z" })]) as Record<
+      string,
+      unknown
+    >[];
     expect(result[0].edited_timestamp).toBe("2026-03-11T10:00:00.000Z");
   });
 
@@ -128,23 +137,27 @@ describe("stripMessages", () => {
   });
 
   test("strips attachments to filename, size, url, dimensions, content_type", () => {
-    const result = stripMessages([makeMessage({
-      attachments: [{
-        id: "att1",
-        filename: "test.png",
-        size: 12345,
-        url: "https://cdn.discord.com/test.png",
-        proxy_url: "https://media.discord.com/test.png",
-        width: 800,
-        height: 600,
-        content_type: "image/png",
-        original_content_type: "image/png",
-        content_scan_version: 4,
-        placeholder: "base64data",
-        placeholder_version: 1,
-        title: "test",
-      }],
-    })]) as Record<string, unknown>[];
+    const result = stripMessages([
+      makeMessage({
+        attachments: [
+          {
+            id: "att1",
+            filename: "test.png",
+            size: 12345,
+            url: "https://cdn.discord.com/test.png",
+            proxy_url: "https://media.discord.com/test.png",
+            width: 800,
+            height: 600,
+            content_type: "image/png",
+            original_content_type: "image/png",
+            content_scan_version: 4,
+            placeholder: "base64data",
+            placeholder_version: 1,
+            title: "test",
+          },
+        ],
+      }),
+    ]) as Record<string, unknown>[];
     const att = (result[0].attachments as Record<string, unknown>[])[0];
     expect(att.filename).toBe("test.png");
     expect(att.size).toBe(12345);
@@ -159,17 +172,26 @@ describe("stripMessages", () => {
   });
 
   test("strips embeds to type, title, description, url", () => {
-    const result = stripMessages([makeMessage({
-      embeds: [{
-        type: "rich",
-        title: "Link Preview",
-        description: "A description",
-        url: "https://example.com",
-        thumbnail: { url: "https://example.com/thumb.png", proxy_url: "https://proxy/thumb.png", width: 100, height: 100 },
-        provider: { name: "Example" },
-        footer: { text: "footer", proxy_icon_url: "https://proxy/icon.png" },
-      }],
-    })]) as Record<string, unknown>[];
+    const result = stripMessages([
+      makeMessage({
+        embeds: [
+          {
+            type: "rich",
+            title: "Link Preview",
+            description: "A description",
+            url: "https://example.com",
+            thumbnail: {
+              url: "https://example.com/thumb.png",
+              proxy_url: "https://proxy/thumb.png",
+              width: 100,
+              height: 100,
+            },
+            provider: { name: "Example" },
+            footer: { text: "footer", proxy_icon_url: "https://proxy/icon.png" },
+          },
+        ],
+      }),
+    ]) as Record<string, unknown>[];
     const embed = (result[0].embeds as Record<string, unknown>[])[0];
     expect(embed.type).toBe("rich");
     expect(embed.title).toBe("Link Preview");
@@ -181,26 +203,32 @@ describe("stripMessages", () => {
   });
 
   test("strips reactions to emoji + count", () => {
-    const result = stripMessages([makeMessage({
-      reactions: [{
-        emoji: { id: null, name: "🔥" },
-        count: 3,
-        count_details: { burst: 0, normal: 3 },
-        burst_colors: [],
-        me_burst: false,
-        burst_me: false,
-        me: true,
-        burst_count: 0,
-      }],
-    })]) as Record<string, unknown>[];
+    const result = stripMessages([
+      makeMessage({
+        reactions: [
+          {
+            emoji: { id: null, name: "🔥" },
+            count: 3,
+            count_details: { burst: 0, normal: 3 },
+            burst_colors: [],
+            me_burst: false,
+            burst_me: false,
+            me: true,
+            burst_count: 0,
+          },
+        ],
+      }),
+    ]) as Record<string, unknown>[];
     const reaction = (result[0].reactions as Record<string, unknown>[])[0];
     expect(reaction).toEqual({ emoji: { id: null, name: "🔥" }, count: 3 });
   });
 
   test("strips mentions to id, username, global_name", () => {
-    const result = stripMessages([makeMessage({
-      mentions: [makeUser({ id: "999", username: "bob", global_name: "Bob" })],
-    })]) as Record<string, unknown>[];
+    const result = stripMessages([
+      makeMessage({
+        mentions: [makeUser({ id: "999", username: "bob", global_name: "Bob" })],
+      }),
+    ]) as Record<string, unknown>[];
     const mention = (result[0].mentions as Record<string, unknown>[])[0];
     expect(mention).toEqual({ id: "999", username: "bob", global_name: "Bob" });
   });
@@ -213,11 +241,13 @@ describe("stripMessages", () => {
 
   test("strips referenced_message recursively", () => {
     const referenced = makeMessage({ id: "original", content: "original msg" });
-    const result = stripMessages([makeMessage({
-      type: 19,
-      referenced_message: referenced,
-      message_reference: { message_id: "original" },
-    })]) as Record<string, unknown>[];
+    const result = stripMessages([
+      makeMessage({
+        type: 19,
+        referenced_message: referenced,
+        message_reference: { message_id: "original" },
+      }),
+    ]) as Record<string, unknown>[];
     const ref = result[0].referenced_message as Record<string, unknown>;
     expect(ref.id).toBe("original");
     expect(ref.content).toBe("original msg");
@@ -226,21 +256,25 @@ describe("stripMessages", () => {
 
   test("caps referenced_message depth at 1 (no nested refs)", () => {
     const deep = makeMessage({ id: "deep", referenced_message: makeMessage({ id: "deeper" }) });
-    const result = stripMessages([makeMessage({
-      type: 19,
-      referenced_message: deep,
-    })]) as Record<string, unknown>[];
+    const result = stripMessages([
+      makeMessage({
+        type: 19,
+        referenced_message: deep,
+      }),
+    ]) as Record<string, unknown>[];
     const ref = result[0].referenced_message as Record<string, unknown>;
     expect(ref.id).toBe("deep");
     expect(ref.referenced_message).toBeUndefined();
   });
 
   test("handles referenced_message: null (deleted original)", () => {
-    const result = stripMessages([makeMessage({
-      type: 19,
-      referenced_message: null,
-      message_reference: { message_id: "deleted123" },
-    })]) as Record<string, unknown>[];
+    const result = stripMessages([
+      makeMessage({
+        type: 19,
+        referenced_message: null,
+        message_reference: { message_id: "deleted123" },
+      }),
+    ]) as Record<string, unknown>[];
     expect(result[0].referenced_message).toBeUndefined();
     expect(result[0].message_reference).toEqual({ message_id: "deleted123" });
   });
@@ -251,18 +285,22 @@ describe("stripMessages", () => {
   });
 
   test("keeps bot flag on author", () => {
-    const result = stripMessages([makeMessage({
-      author: makeUser({ bot: true, username: "webhook-bot" }),
-    })]) as Record<string, unknown>[];
+    const result = stripMessages([
+      makeMessage({
+        author: makeUser({ bot: true, username: "webhook-bot" }),
+      }),
+    ]) as Record<string, unknown>[];
     expect((result[0].author as Record<string, unknown>).bot).toBe(true);
   });
 
   test("keeps thread, sticker_items, poll when present", () => {
-    const result = stripMessages([makeMessage({
-      thread: { id: "t1", name: "thread", message_count: 5 },
-      sticker_items: [{ id: "s1", name: "sticker", format_type: 1 }],
-      poll: { question: { text: "yes or no?" } },
-    })]) as Record<string, unknown>[];
+    const result = stripMessages([
+      makeMessage({
+        thread: { id: "t1", name: "thread", message_count: 5 },
+        sticker_items: [{ id: "s1", name: "sticker", format_type: 1 }],
+        poll: { question: { text: "yes or no?" } },
+      }),
+    ]) as Record<string, unknown>[];
     expect(result[0].thread).toBeDefined();
     expect(result[0].sticker_items).toBeDefined();
     expect(result[0].poll).toBeDefined();
@@ -289,12 +327,14 @@ describe("stripSearchResults", () => {
 
 describe("stripDMList", () => {
   test("strips recipient user objects", () => {
-    const dms = [{
-      id: "dm1",
-      type: 1,
-      last_message_id: "999",
-      recipients: [makeUser({ username: "bob", global_name: "Bob" })],
-    }];
+    const dms = [
+      {
+        id: "dm1",
+        type: 1,
+        last_message_id: "999",
+        recipients: [makeUser({ username: "bob", global_name: "Bob" })],
+      },
+    ];
     const result = stripDMList(dms) as Record<string, unknown>[];
     const recipient = (result[0].recipients as Record<string, unknown>[])[0];
     expect(recipient.username).toBe("bob");
@@ -328,17 +368,25 @@ describe("stripUserResponse", () => {
 
 describe("stripGuilds", () => {
   test("keeps id, name, owner, member count; drops icon, permissions", () => {
-    const guilds = [{
+    const guilds = [
+      {
+        id: "g1",
+        name: "Test Server",
+        icon: "iconhash",
+        owner: true,
+        permissions: "2147483647",
+        approximate_member_count: 100,
+        approximate_presence_count: 50,
+      },
+    ];
+    const result = stripGuilds(guilds) as Record<string, unknown>[];
+    expect(result[0]).toEqual({
       id: "g1",
       name: "Test Server",
-      icon: "iconhash",
       owner: true,
-      permissions: "2147483647",
       approximate_member_count: 100,
       approximate_presence_count: 50,
-    }];
-    const result = stripGuilds(guilds) as Record<string, unknown>[];
-    expect(result[0]).toEqual({ id: "g1", name: "Test Server", owner: true, approximate_member_count: 100 });
+    });
   });
 });
 
@@ -349,8 +397,22 @@ describe("size reduction", () => {
         id: String(i),
         content: `message ${i}`,
         mentions: i % 3 === 0 ? [makeUser({ id: `mention${i}` })] : [],
-        reactions: i % 4 === 0 ? [{ emoji: { id: null, name: "👍" }, count: 1, count_details: { burst: 0, normal: 1 }, me: false, burst_colors: [], me_burst: false, burst_me: false, burst_count: 0 }] : undefined,
-      })
+        reactions:
+          i % 4 === 0
+            ? [
+                {
+                  emoji: { id: null, name: "👍" },
+                  count: 1,
+                  count_details: { burst: 0, normal: 1 },
+                  me: false,
+                  burst_colors: [],
+                  me_burst: false,
+                  burst_me: false,
+                  burst_count: 0,
+                },
+              ]
+            : undefined,
+      }),
     );
     const rawSize = JSON.stringify(messages).length;
     const strippedSize = JSON.stringify(stripMessages(messages)).length;

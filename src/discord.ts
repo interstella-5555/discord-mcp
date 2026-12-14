@@ -1,165 +1,206 @@
-import { Cache, defaultCache } from "./cache.js";
+import { setTimeout as sleep } from "node:timers/promises";
+import { join } from "node:path";
+import { z } from "zod";
+import { Cache } from "./cache.js";
 import { Logger } from "./logger.js";
-import { defaultThrottle, Throttle } from "./throttle.js";
-import type { RateLimitHeaders, RequestLog } from "./types.js";
+import { accountStorage, storageDir, type Mode } from "./storage.js";
+import { Throttle } from "./throttle.js";
+import { user } from "./types.js";
 
-interface RequestOptions {
-  tool: string;
-  params?: Record<string, unknown>;
-  cacheTtl?: number; // ms
-  itemsCount?: number;
+export class PublicError extends Error {}
+export class ApiError extends PublicError {
+  constructor(
+    readonly status: number,
+    readonly code?: number,
+  ) {
+    super("Discord HTTP " + status + (code === undefined ? "" : " (code " + code + ")"));
+  }
+}
+
+export function configuration(env: NodeJS.ProcessEnv = process.env) {
+  const legacy = env.DISCORD_AUTH_MODE === undefined && !env.DISCORD_BOT_TOKEN && !!env.DISCORD_TOKEN;
+  const mode = env.DISCORD_AUTH_MODE ?? (legacy ? "user" : "bot");
+  if (mode !== "bot" && mode !== "user") throw new PublicError("Invalid DISCORD_AUTH_MODE");
+  const token = (mode === "bot" ? env.DISCORD_BOT_TOKEN : env.DISCORD_TOKEN)?.trim();
+  if (!token || /\s/.test(token))
+    throw new PublicError(mode === "bot" ? "Set DISCORD_BOT_TOKEN" : "Set DISCORD_TOKEN");
+  return { mode, token, legacy } as const;
+}
+
+type Transport = (url: string, options: RequestInit) => Promise<Response>;
+type Pending = { controller: AbortController; promise: Promise<unknown>; count: number };
+
+async function read(response: Response) {
+  const reader = response.body?.getReader();
+  if (!reader) return { data: undefined, bytes: 0 };
+  const chunks: Uint8Array[] = [];
+  let bytes = 0;
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    bytes += value.length;
+    if (bytes > 8 * 1024 * 1024) {
+      await reader.cancel();
+      throw new PublicError("Response exceeds 8 MiB. Request a smaller page.");
+    }
+    chunks.push(value);
+  }
+  let data: unknown;
+  try {
+    data = JSON.parse(Buffer.concat(chunks).toString());
+  } catch {}
+  return { data, bytes };
 }
 
 export class DiscordClient {
-  private readonly baseUrl = "https://discord.com/api/v10";
-  private readonly token: string;
-  private readonly logger: Logger;
-  private readonly throttle: Throttle;
-  private readonly cache: Cache;
-
-  // Constants
-  private readonly MIN_INTERVAL_MS = 3_000;
-  private readonly MAX_JITTER_MS = 4_000;
-  private readonly MAX_RETRIES = 2;
+  private cache?: Cache;
+  private identity?: string;
+  private verifiedUntil = 0;
+  private active = 0;
+  private pending = new Map<string, Pending>();
+  private throttle: Throttle;
+  private logger = new Logger();
 
   constructor(
-    token: string,
-    logger: Logger,
-    throttle: Throttle = defaultThrottle,
-    cache: Cache = defaultCache,
+    readonly mode: Mode,
+    private token: string,
+    private transport: Transport = fetch,
+    private dir = storageDir(),
+    interval = 3000,
+    readonly legacy = false,
   ) {
-    this.token = token;
-    this.logger = logger;
-    this.throttle = throttle;
-    this.cache = cache;
+    this.throttle = new Throttle(join(dir, "limits.db"), interval);
   }
 
-  private parseRateLimitHeaders(headers: Headers): RateLimitHeaders {
-    return {
-      remaining: headers.has("x-ratelimit-remaining")
-        ? parseInt(headers.get("x-ratelimit-remaining")!, 10)
-        : null,
-      resetAfter: headers.has("x-ratelimit-reset-after")
-        ? parseFloat(headers.get("x-ratelimit-reset-after")!)
-        : null,
-      bucket: headers.get("x-ratelimit-bucket"),
-    };
-  }
-
-  async request<T = unknown>(
-    method: string,
-    path: string,
-    options: RequestOptions
-  ): Promise<T> {
-    const cacheKey = `${method}:${path}`;
-
-    // Check cache
-    if (options.cacheTtl) {
-      const cached = this.cache.get(cacheKey);
-      if (cached !== undefined) {
-        this.logger.logRequest({
-          ts: new Date().toISOString(),
-          tool: options.tool,
-          endpoint: `${method} ${path}`,
-          status: 200,
-          ms: 0,
-          delay: 0,
-          queue: 0,
-          response_size: 0,
-          items_count: options.itemsCount ?? 0,
-          cache_hit: true,
-          params: options.params ?? {},
-        });
-        return cached as T;
-      }
+  private async shared<T>(key: string, signal: AbortSignal, run: (s: AbortSignal) => Promise<T>): Promise<T> {
+    signal.throwIfAborted();
+    let pending = this.pending.get(key);
+    if (!pending || pending.controller.signal.aborted) {
+      const controller = new AbortController();
+      const promise = run(controller.signal).finally(() => {
+        if (this.pending.get(key)?.controller === controller) this.pending.delete(key);
+      });
+      pending = { controller, promise, count: 0 };
+      this.pending.set(key, pending);
     }
+    pending.count++;
+    const entry = pending;
+    return new Promise<T>((resolve, reject) => {
+      const abort = () => reject(signal.reason);
+      signal.addEventListener("abort", abort, { once: true });
+      entry.promise
+        .then((v) => resolve(v as T), reject)
+        .finally(() => signal.removeEventListener("abort", abort));
+    }).finally(() => {
+      if (--entry.count === 0 && signal.aborted) entry.controller.abort();
+    });
+  }
 
-    // Execute with retry
-    let lastError: Error | null = null;
-    for (let attempt = 0; attempt <= this.MAX_RETRIES; attempt++) {
-      // Cross-process throttle: waits for shared lock + jitter
-      const waitMs = await this.throttle.wait(this.MIN_INTERVAL_MS, this.MAX_JITTER_MS);
-
-      const start = Date.now();
-      const response = await fetch(`${this.baseUrl}${path}`, {
-        method,
+  private async request<T>(path: string, schema: z.ZodType<T>, signal: AbortSignal) {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const delay = await this.throttle.wait(path, signal);
+      signal.throwIfAborted();
+      const response = await this.transport("https://discord.com/api/v10" + path, {
+        method: "GET",
+        signal,
+        redirect: "error",
         headers: {
-          Authorization: this.token,
-          "Content-Type": "application/json",
-          "User-Agent": "discord-mcp/1.0",
+          Authorization: this.mode === "bot" ? "Bot " + this.token : this.token,
+          "User-Agent": "DiscordBot (https://github.com/interstella-5555/discord-mcp, 2.0.0)",
         },
       });
-
-      const responseText = await response.text();
-      const elapsed = Date.now() - start;
-      const rateLimits = this.parseRateLimitHeaders(response.headers);
-
-      const log: RequestLog = {
-        ts: new Date().toISOString(),
-        tool: options.tool,
-        endpoint: `${method} ${path}`,
-        status: response.status,
-        ms: elapsed,
-        delay: waitMs / 1000,
-        queue: 0,
-        response_size: responseText.length,
-        items_count: 0,
-        cache_hit: false,
-        params: options.params ?? {},
-      };
-
-      if (response.status === 429) {
-        let retryAfter = 5; // default fallback
-        try {
-          const body = JSON.parse(responseText);
-          retryAfter = body.retry_after ?? retryAfter;
-        } catch {}
-
-        log.retry_after = retryAfter;
-        log.retry = attempt + 1;
-        log.ratelimit_remaining = rateLimits.remaining ?? undefined;
-        log.ratelimit_reset_after = rateLimits.resetAfter ?? undefined;
-        this.logger.logRequest(log);
-
-        if (attempt < this.MAX_RETRIES) {
-          await new Promise((r) => setTimeout(r, retryAfter * 1000));
-          continue;
-        }
-
-        lastError = new Error(
-          `Rate limited on ${method} ${path} after ${this.MAX_RETRIES} retries`
-        );
-        break;
+      const { data, bytes } = await read(response);
+      signal.throwIfAborted();
+      const { headers, status } = response;
+      this.logger.response(status, bytes, delay);
+      const info = z
+        .object({
+          code: z.int().optional(),
+          retry_after: z.number().nonnegative().optional(),
+          global: z.boolean().optional(),
+        })
+        .safeParse(data).data;
+      const fallback = Number(headers.get("retry-after"));
+      const retry = info?.retry_after ?? (Number.isFinite(fallback) && fallback > 0 ? fallback : 5);
+      this.throttle.observe(path, headers, status, retry, info?.global);
+      if (status === 429 && attempt < 2) continue;
+      if (status === 202 && path.includes("/messages/search?")) {
+        if (attempt === 2) throw new PublicError("Discord is still indexing. Retry later.");
+        await sleep(Math.min(60000, Math.max(100, retry * 1000)), undefined, { signal });
+        continue;
       }
-
-      if (!response.ok) {
-        this.logger.logRequest(log);
-        throw new Error(
-          `Discord API error ${response.status}: ${responseText}`
-        );
-      }
-
-      const data = JSON.parse(responseText);
-      log.items_count = Array.isArray(data)
-        ? data.length
-        : data?.messages
-          ? data.messages.length
-          : 1;
-      this.logger.logRequest(log);
-      this.logger.logResponse(options.tool, options.params ?? {}, data);
-
-      // Cache if requested
-      if (options.cacheTtl) {
-        this.cache.set(cacheKey, data, options.cacheTtl);
-      }
-
-      return data as T;
+      if (status === 401) this.verifiedUntil = 0;
+      if (status !== 200) throw new ApiError(status, info?.code);
+      const parsed = schema.safeParse(data);
+      if (!parsed.success) throw new PublicError("Invalid Discord response");
+      return { raw: data, parsed: parsed.data };
     }
-
-    throw lastError ?? new Error("Request failed");
+    throw new PublicError("Retry limit reached");
   }
 
-  getLogger(): Logger {
-    return this.logger;
+  async archive(signal: AbortSignal) {
+    if (this.cache && Date.now() < this.verifiedUntil) return this.cache;
+    return this.shared("identity", signal, async (s) => {
+      const { raw, parsed } = await this.request("/users/@me", user, s);
+      if ((parsed.bot === true) !== (this.mode === "bot") || (this.identity && parsed.id !== this.identity))
+        throw new PublicError("Unexpected Discord identity");
+      if (!this.cache) {
+        try {
+          const storage = await accountStorage(this.mode, parsed.id, this.dir, this.legacy);
+          s.throwIfAborted();
+          this.cache = new Cache(storage);
+        } catch {
+          throw new PublicError(
+            "Cannot unlock encrypted archive. Check the system keychain or DISCORD_STORAGE_KEY.",
+          );
+        }
+      }
+      this.identity = parsed.id;
+      this.cache.set("/users/@me", raw, 300000);
+      this.verifiedUntil = Date.now() + 300000;
+      return this.cache;
+    });
+  }
+
+  async get<T>(path: string, schema: z.ZodType<T>, signal: AbortSignal, ttl = 60000) {
+    const cache = await this.archive(signal);
+    signal.throwIfAborted();
+    const cached = cache.get(path);
+    if (cached !== undefined) {
+      const parsed = schema.safeParse(cached);
+      if (parsed.success) {
+        this.logger.hit();
+        return parsed.data;
+      }
+    }
+    return this.shared("GET " + path, signal, async (s) => {
+      const result = await this.request(path, schema, s);
+      s.throwIfAborted();
+      cache.set(path, result.raw, ttl);
+      return result.parsed;
+    });
+  }
+
+  async call<T>(signal: AbortSignal, run: (s: AbortSignal) => Promise<T>) {
+    if (this.active >= 32) throw new PublicError("Too many pending calls");
+    this.logger.call(++this.active);
+    const deadline = AbortSignal.timeout(45000);
+    try {
+      return await run(AbortSignal.any([signal, deadline]));
+    } catch (e) {
+      this.logger.error();
+      if (deadline.aborted) throw new PublicError("Request timed out. Retry later.");
+      if (signal.aborted) throw new PublicError("Request cancelled");
+      throw e;
+    } finally {
+      this.active--;
+    }
+  }
+
+  close() {
+    for (const entry of this.pending.values()) entry.controller.abort();
+    this.cache?.close();
+    this.throttle.close();
+    this.logger.printStats();
   }
 }
