@@ -106,7 +106,7 @@ export class DiscordClient {
         redirect: "error",
         headers: {
           Authorization: this.mode === "bot" ? "Bot " + this.token : this.token,
-          "User-Agent": "DiscordBot (https://github.com/interstella-5555/discord-mcp, 2.1.0)",
+          "User-Agent": "DiscordBot (https://github.com/interstella-5555/discord-mcp, 2.2.0)",
         },
       });
       const { data, bytes } = await read(response);

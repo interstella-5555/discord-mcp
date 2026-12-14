@@ -2,9 +2,13 @@
 
 A read-only Discord MCP server for Bun. Read channels, threads, messages, pins, guilds and reactions, search Discord, and search an encrypted archive of previously fetched messages.
 
+## Upgrading from 2.0 or 2.1
+
+Version 2.2 has one search tool. Existing Discord searches work unchanged. Replace calls to `search_local_messages` with `search_messages` and add `"source":"local"` to the arguments. Restart the MCP client to refresh its tool list. The archive and key are unchanged.
+
 ## Upgrading from 1.x
 
-Existing installations with only `DISCORD_TOKEN` continue in compatibility mode. Keep your existing MCP command and restart the client after updating. A cached GitHub package may keep running an older revision. Check the server version in MCP Inspector. Version 2 exposes `search_local_messages`.
+Existing installations with only `DISCORD_TOKEN` continue in compatibility mode. Keep your existing MCP command and restart the client after updating. A cached GitHub package may keep running an older revision. Check the server version in MCP Inspector.
 
 - Compatibility mode keeps the original 11 tools and their text result shapes. New clients can read the structured results, including pagination cursors. Setting an explicit mode switches text results to the structured format.
 - Previously stored data is left in place. The server never reads the old shared cache during normal operation. Existing files may still contain plaintext. See [migration](#migrating-a-single-account).
@@ -35,21 +39,23 @@ Existing users of the GitHub launcher can keep using `bunx --bun github:interste
 
 ## Searching messages
 
-Use `search_messages` for a guild search on Discord. Discord searches the history available to the account and returns one page at a time. Identical searches can reuse a response for 60 seconds. The server does not mirror channels, fetch additional pages automatically or run a background sync.
+Call `search_messages` with `{"guild_id":"123456789012345678","query":"release"}` to search Discord. Omitting `source` is equivalent to `"source":"discord"`. Discord searches the history available to the account and returns one page at a time. Identical searches can reuse a response for 60 seconds. The server does not mirror channels, fetch additional pages automatically or run a background sync.
 
-Use `search_local_messages` to look through messages already retrieved by reads, searches, pins or migration. A local miss does not imply a Discord miss. The server checks identity on first use and after five minutes, even for local searches. The local search text never goes to Discord. Each connection owns a Bun process which exits when its client closes.
+Call `search_messages` with `{"source":"local","query":"release"}` to search previously fetched messages. Local search requires a query and accepts a channel ID. It does not accept `guild_id` or `in_thread`. A local miss does not imply a Discord miss. The server checks identity on first use and after five minutes, even for local searches. The local search text never goes to Discord. Each connection owns a Bun process which exits when its client closes.
 
-The local tool uses SQLite FTS5 with weighted relevance, Unicode normalization and a separate trigram index. It searches message text, author names, filenames, embeds, forwarded content and components. It does not read attachment bodies. Page with `limit` and `offset`. The output includes `scope`, `indexed_messages` for the account and `total_results` for the query.
+The response identifies the selected `source`. Discord returns groups of messages. Local search returns a flat list. Neither mode falls back to the other on empty results or errors.
+
+Local mode uses SQLite FTS5 with weighted relevance, Unicode normalization and a separate trigram index. It searches message text, author names, filenames, embeds, forwarded content and components. It does not read attachment bodies. Page with `limit` and `offset`. The output includes `scope`, `indexed_messages` for the account and `total_results` for the query.
 
 | Input | Effect |
 |---|---|
-| `{"query":"lodz faktura"}` | Both words, including Polish spellings such as Łódź |
-| `{"query":"plan wydania","mode":"phrase"}` | Consecutive words in order |
-| `{"query":"\"plan wydania\" grud*"}` | Phrase plus a word starting with grud |
-| `{"query":"projekt sprzed","mode":"prefix"}` | Both word prefixes |
-| `{"query":"oferta kosztorys","mode":"any"}` | Either word |
-| `{"query":"-408","mode":"contains"}` | Literal fragment of at least three characters |
-| `{"query":"umowa","has":"file","after":"2026-01-01","sort":"newest","compact":true}` | Short excerpts from messages with attachments, newest first |
+| `{"source":"local","query":"lodz faktura"}` | Both words, including Polish spellings such as Łódź |
+| `{"source":"local","query":"plan wydania","mode":"phrase"}` | Consecutive words in order |
+| `{"source":"local","query":"\"plan wydania\" grud*"}` | Phrase plus a word starting with grud |
+| `{"source":"local","query":"projekt sprzed","mode":"prefix"}` | Both word prefixes |
+| `{"source":"local","query":"oferta kosztorys","mode":"any"}` | Either word |
+| `{"source":"local","query":"-408","mode":"contains"}` | Literal fragment of at least three characters |
+| `{"source":"local","query":"umowa","has":"file","after":"2026-01-01","sort":"newest","compact":true}` | Short excerpts from messages with attachments, newest first |
 
 Additional filters include `channel_id`, `author_id`, `before` and `has` values `link` and `embed`. Dates are UTC, inclusive for after and exclusive for before. Sort by relevance, newest or oldest.
 
@@ -88,8 +94,7 @@ The importer verifies the current Discord identity before opening the archive. I
 | `list_channels` | Channels grouped by category in structured output |
 | `read_messages` | Messages with a single before, after or around cursor |
 | `list_dms` | Conversation list in user mode only |
-| `search_messages` | Discord search with content, author, channel, attachment and date filters |
-| `search_local_messages` | Ranked FTS5 search over the partial local archive |
+| `search_messages` | Discord guild search by default, ranked FTS5 archive search with `source: "local"` |
 | `list_threads` | Active threads by guild and parent channel, or public archived threads |
 | `list_pinned_messages` | Pins and pin timestamps |
 | `get_user_info` | User profile with optional server membership |

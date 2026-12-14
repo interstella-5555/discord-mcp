@@ -31,10 +31,15 @@ test("stdio initializes in bot mode, omits personal DMs, and keeps content off s
   try {
     await client.connect(transport);
     const list = await client.listTools();
-    expect(list.tools).toHaveLength(11);
+    expect(list.tools).toHaveLength(10);
     expect(list.tools.some((t) => t.name === "list_dms")).toBeFalse();
     const result = await client.callTool({ name: "get_me", arguments: {} });
     expect(result.structuredContent).toEqual({ id: "101", username: "sensitiveName", bot: true });
+    const local = await client.callTool({
+      name: "search_messages",
+      arguments: { source: "local", query: "absent" },
+    });
+    expect(local.structuredContent).toMatchObject({ source: "local", messages: [], total_results: 0 });
     const bytes = files(join(home, ".discord-mcp", "v2"));
     expect(bytes.includes("sensitive")).toBeFalse();
     expect(bytes.includes("example")).toBeFalse();
@@ -80,7 +85,7 @@ test("original DISCORD_TOKEN installation reads the existing text format and sup
   try {
     await client.connect(transport);
     const list = await client.listTools();
-    expect(list.tools).toHaveLength(12);
+    expect(list.tools).toHaveLength(11);
     for (const [name, args, id] of [
       ["list_dms", {}, "22"],
       ["read_messages", { channel_id: "22" }, "33"],
@@ -90,6 +95,11 @@ test("original DISCORD_TOKEN installation reads the existing text format and sup
       expect(data[0].id).toBe(id);
       expect(result.structuredContent).toBeDefined();
     }
+    const local = await client.callTool({
+      name: "search_messages",
+      arguments: { source: "local", query: "synthetic" },
+    });
+    expect(local.structuredContent).toMatchObject({ source: "local", messages: [{ id: "33" }] });
   } finally {
     await client.close();
   }

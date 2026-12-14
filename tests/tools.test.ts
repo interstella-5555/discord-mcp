@@ -1,4 +1,4 @@
-import { test, expect, beforeEach, afterEach } from "bun:test";
+import { test, expect, beforeEach, afterEach, spyOn } from "bun:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { DiscordClient } from "../src/discord.js";
@@ -45,6 +45,7 @@ beforeEach(async () => {
         ]);
       if (path.endsWith("/messages")) return Response.json([content]);
       if (path.endsWith("/messages/search")) {
+        if (path.startsWith("/guilds/403/")) return Response.json({ code: 50001 }, { status: 403 });
         if (requests.filter((r) => r.pathname === u.pathname).length === 1)
           return Response.json({ retry_after: 0 }, { status: 202 });
         return Response.json({
@@ -91,7 +92,8 @@ async function call(name: string, args: Record<string, unknown> = {}) {
 
 test("all tools advertise read-only typed results", async () => {
   const { tools } = await client.listTools();
-  expect(tools).toHaveLength(12);
+  expect(tools).toHaveLength(11);
+  expect(tools.filter((t) => t.name.startsWith("search")).map((t) => t.name)).toEqual(["search_messages"]);
   for (const tool of tools) {
     expect(tool.annotations?.readOnlyHint).toBeTrue();
     expect(tool.outputSchema?.type).toBe("object");
@@ -111,17 +113,19 @@ test("empty Discord content still returns components, embeds and snapshots, sear
   const text = JSON.stringify(result);
   for (const word of ["nestedSecret", "embedded", "forwardedText"]) expect(text).toContain(word);
   const count = requests.length;
-  const local = await call("search_local_messages", { query: "nestedSecret forwardedText" });
+  const local = await call("search_messages", { source: "local", query: "nestedSecret forwardedText" });
+  expect(local).toMatchObject({ source: "local", scope: "local_archive" });
   expect(local.messages).toHaveLength(1);
   expect(local.indexed_messages).toBe(1);
-  const excerpt = await call("search_local_messages", {
+  const excerpt = await call("search_messages", {
+    source: "local",
     query: "stedsec",
     mode: "contains",
     author_id: "11",
     compact: true,
   });
   expect(excerpt.total_results).toBe(1);
-  const absent = await call("search_local_messages", { query: "absent" });
+  const absent = await call("search_messages", { source: "local", query: "absent" });
   expect(absent.total_results).toBe(0);
   expect(requests.length).toBe(count);
 });
@@ -134,6 +138,16 @@ test("validates inputs before HTTP", async () => {
     ["read_messages", { channel_id: "1", limit: 2.5 }],
     ["search_messages", { guild_id: "1", before: "2025-02-30" }],
     ["search_messages", { guild_id: "1", in_thread: 42 }],
+    ["search_messages", { query: "missing guild" }],
+    ["search_messages", { source: "other", guild_id: "1" }],
+    ["search_messages", { guild_id: "1", mode: "prefix", query: "private" }],
+    ["search_messages", { guild_id: "1", offset: 9976 }],
+    ["search_messages", { source: "local" }],
+    ["search_messages", { source: "local", guild_id: "1", query: "private" }],
+    ["search_messages", { source: "local", in_thread: true, query: "private" }],
+    ["search_messages", { source: "local", query: "private", has: "video" }],
+    ["search_messages", { source: "local", query: "private", before: "12345" }],
+    ["search_messages", { source: "local", query: "ab", mode: "contains" }],
     ["list_threads", { channel_id: "1" }],
     ["list_reactions", { channel_id: "1", message_id: "1", emoji: "bad/path" }],
   ] as const) {
@@ -145,7 +159,10 @@ test("validates inputs before HTTP", async () => {
 test("202 retries, UTC snowflakes, search pagination and index state", async () => {
   const args = { guild_id: "1", before: "2026-03-01", after: "2026-02-01", query: "example", limit: 1 };
   const page = await call("search_messages", args);
+  expect(page.source).toBe("discord");
   expect(page.next_offset).toBe(1);
+  expect(requests.at(-1)?.searchParams.has("source")).toBeFalse();
+  expect(await call("search_messages", { ...args, source: "discord" })).toEqual(page);
   expect(page.doing_deep_historical_index).toBeTrue();
   expect(requests).toHaveLength(3);
   const toId = (d: string) => BigInt(Date.parse(d) - 1420070400000) * 4194304n;
@@ -191,4 +208,39 @@ test("member details are optional, only unknown membership falls back", async ()
   await expect(call("get_user_info", { user_id: "12", guild_id: "1" })).rejects.toThrow("HTTP 403");
   expect(requests.at(-1)?.pathname).toEndWith("/members/12");
   expect(await call("get_user_info", { user_id: "13", guild_id: "1" })).toEqual(msg.author);
+});
+
+test("local searches only check identity and never substitute archive hits for a Discord error", async () => {
+  const args = { query: "privateSearch" };
+  const result = await call("search_messages", { ...args, source: "local" });
+  expect(result.total_results).toBe(0);
+  expect(requests.map((r) => r.pathname + r.search)).toEqual(["/api/v10/users/@me"]);
+  await call("read_messages", { channel_id: "2345" });
+  await expect(call("search_messages", { query: "nestedSecret", guild_id: "403" })).rejects.toThrow(
+    "HTTP 403",
+  );
+  expect(requests.at(-1)?.pathname).toBe("/api/v10/guilds/403/messages/search");
+  const cached = await call("search_messages", { query: "nestedSecret", source: "local" });
+  expect(cached.total_results).toBe(1);
+  expect(requests).toHaveLength(3);
+});
+
+test("Discord responses expire after one minute and stay searchable locally", async () => {
+  const args = { guild_id: "1", query: "hiddenMarker" };
+  const initial = await call("search_messages", args);
+  const start = Date.now();
+  const clock = spyOn(Date, "now");
+  try {
+    clock.mockReturnValue(start + 55000);
+    expect(await call("search_messages", { ...args, source: "discord" })).toEqual(initial);
+    expect(requests).toHaveLength(3);
+    clock.mockReturnValue(start + 61000);
+    const local = await call("search_messages", { source: "local", query: args.query });
+    expect(local.total_results).toBe(1);
+    expect(requests).toHaveLength(3);
+    expect(await call("search_messages", args)).toEqual(initial);
+    expect(requests).toHaveLength(4);
+  } finally {
+    clock.mockRestore();
+  }
 });
