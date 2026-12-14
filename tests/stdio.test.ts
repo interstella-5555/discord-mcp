@@ -19,8 +19,8 @@ test("stdio initializes in bot mode, omits personal DMs, and keeps content off s
   );
   const transport = new StdioClientTransport({
     command: process.execPath,
-    args: ["--preload", preload, process.env.TEST_BUILD ? "build/index.js" : "src/index.ts"],
-    env: { HOME: home, DISCORD_BOT_TOKEN: "example", DISCORD_STORAGE_KEY: "42".repeat(32) },
+    args: ["--no-env-file", "--preload", preload, process.env.TEST_BUILD ? "build/index.js" : "src/index.ts"],
+    env: { HOME: home, DISCORD_BOT_TOKEN: "example" },
     stderr: "pipe",
   });
   const client = new Client({ name: "stdio-test", version: "1" });
@@ -37,9 +37,9 @@ test("stdio initializes in bot mode, omits personal DMs, and keeps content off s
     expect(result.structuredContent).toEqual({ id: "101", username: "sensitiveName", bot: true });
     const local = await client.callTool({
       name: "search_messages",
-      arguments: { source: "local", query: "absent" },
+      arguments: { source: "local", guild_id: "1", query: "absent" },
     });
-    expect(local.structuredContent).toMatchObject({ source: "local", messages: [], total_results: 0 });
+    expect(local.isError).toBeTrue();
     const bytes = files(join(home, ".discord-mcp", "v2"));
     expect(bytes.includes("sensitive")).toBeFalse();
     expect(bytes.includes("example")).toBeFalse();
@@ -50,7 +50,7 @@ test("stdio initializes in bot mode, omits personal DMs, and keeps content off s
   expect(stderr).not.toContain("example");
 });
 
-test("no credentials creates no archive", async () => {
+test("no credentials creates no cache", async () => {
   const home = temp();
   const proc = Bun.spawn([process.execPath, "--no-env-file", "src/index.ts"], {
     env: { HOME: home },
@@ -78,7 +78,7 @@ test("original DISCORD_TOKEN installation reads the existing text format and sup
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: ["--no-env-file", "--preload", preload, process.env.TEST_BUILD ? "build/index.js" : "src/index.ts"],
-    env: { HOME: home, DISCORD_TOKEN: "legacy", DISCORD_STORAGE_KEY: "42".repeat(32) },
+    env: { HOME: home, DISCORD_TOKEN: "legacy" },
     stderr: "pipe",
   });
   const client = new Client({ name: "upgrade-test", version: "1" });
@@ -97,10 +97,57 @@ test("original DISCORD_TOKEN installation reads the existing text format and sup
     }
     const local = await client.callTool({
       name: "search_messages",
-      arguments: { source: "local", query: "synthetic" },
+      arguments: { source: "local", guild_id: "1", query: "synthetic" },
     });
-    expect(local.structuredContent).toMatchObject({ source: "local", messages: [{ id: "33" }] });
+    expect(local.isError).toBeTrue();
   } finally {
     await client.close();
   }
 }, 15000);
+
+test("search reuses only a matching encrypted response across process restarts", async () => {
+  const home = temp();
+  const preload = join(home, "search.js");
+  writeFileSync(
+    preload,
+    `
+    globalThis.fetch=async (url,options)=>{
+      if(options.headers.Authorization!=="Bot example") throw Error("bad auth");
+      if(url.endsWith("/users/@me")) return Response.json({id:"101",username:"test",bot:true});
+      const u=new URL(url);
+      if(u.pathname!=="/api/v10/guilds/123/messages/search") throw Error("bad route");
+      const content=u.searchParams.get("content");
+      if(content==="firstQuery" && process.env.RESTARTED) throw Error("duplicate search");
+      return Response.json({total_results:content==="firstQuery"?1:2,messages:[]});
+    };
+  `,
+  );
+  for (const restarted of ["", "yes"]) {
+    const transport = new StdioClientTransport({
+      command: process.execPath,
+      args: [
+        "--no-env-file",
+        "--preload",
+        preload,
+        process.env.TEST_BUILD ? "build/index.js" : "src/index.ts",
+      ],
+      env: { HOME: home, DISCORD_BOT_TOKEN: "example", RESTARTED: restarted },
+      stderr: "pipe",
+    });
+    const client = new Client({ name: "search-test", version: "1" });
+    try {
+      await client.connect(transport);
+      const search = async (query: string) =>
+        (await client.callTool({ name: "search_messages", arguments: { guild_id: "123", query } }))
+          .structuredContent;
+      expect(await search("firstQuery")).toMatchObject({ total_results: 1, source: "discord" });
+      if (restarted)
+        expect(await search("differentQuery")).toMatchObject({ total_results: 2, source: "discord" });
+    } finally {
+      await client.close();
+    }
+  }
+  const bytes = files(join(home, ".discord-mcp", "v2"));
+  for (const text of ["firstQuery", "differentQuery", "example", "/guilds/123"])
+    expect(bytes.includes(text)).toBeFalse();
+}, 25000);

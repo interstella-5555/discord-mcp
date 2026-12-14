@@ -106,7 +106,7 @@ export class DiscordClient {
         redirect: "error",
         headers: {
           Authorization: this.mode === "bot" ? "Bot " + this.token : this.token,
-          "User-Agent": "DiscordBot (https://github.com/interstella-5555/discord-mcp, 2.2.0)",
+          "User-Agent": "DiscordBot (https://github.com/interstella-5555/discord-mcp, 3.0.0)",
         },
       });
       const { data, bytes } = await read(response);
@@ -133,37 +133,37 @@ export class DiscordClient {
       if (status !== 200) throw new ApiError(status, info?.code);
       const parsed = schema.safeParse(data);
       if (!parsed.success) throw new PublicError("Invalid Discord response");
-      return { raw: data, parsed: parsed.data };
+      return parsed.data;
     }
     throw new PublicError("Retry limit reached");
   }
 
-  async archive(signal: AbortSignal) {
+  private async verifiedCache(signal: AbortSignal) {
     if (this.cache && Date.now() < this.verifiedUntil) return this.cache;
     return this.shared("identity", signal, async (s) => {
-      const { raw, parsed } = await this.request("/users/@me", user, s);
+      const parsed = await this.request("/users/@me", user, s);
       if ((parsed.bot === true) !== (this.mode === "bot") || (this.identity && parsed.id !== this.identity))
         throw new PublicError("Unexpected Discord identity");
       if (!this.cache) {
         try {
-          const storage = await accountStorage(this.mode, parsed.id, this.dir, this.legacy);
+          const storage = accountStorage(this.mode, parsed.id, this.token, this.dir);
           s.throwIfAborted();
           this.cache = new Cache(storage);
         } catch {
           throw new PublicError(
-            "Cannot open encrypted archive. Check the system keychain, DISCORD_STORAGE_KEY and SQLCipher installation.",
+            "Cannot open encrypted response cache. Check directory permissions and available space.",
           );
         }
       }
       this.identity = parsed.id;
-      this.cache.set("/users/@me", raw, 300000);
+      this.cache.set("/users/@me", parsed, 300000);
       this.verifiedUntil = Date.now() + 300000;
       return this.cache;
     });
   }
 
   async get<T>(path: string, schema: z.ZodType<T>, signal: AbortSignal, ttl = 60000) {
-    const cache = await this.archive(signal);
+    const cache = await this.verifiedCache(signal);
     signal.throwIfAborted();
     const cached = cache.get(path);
     if (cached !== undefined) {
@@ -176,8 +176,8 @@ export class DiscordClient {
     return this.shared("GET " + path, signal, async (s) => {
       const result = await this.request(path, schema, s);
       s.throwIfAborted();
-      cache.set(path, result.raw, ttl);
-      return result.parsed;
+      cache.set(path, result, ttl);
+      return result;
     });
   }
 

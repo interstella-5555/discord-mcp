@@ -1,6 +1,6 @@
 {
   "name": "discord-mcp",
-  "version": "2.2.0",
+  "version": "3.0.0",
   "type": "module",
   "packageManager": "bun@1.4.5",
   "bin": {
@@ -10,8 +10,7 @@
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit",
     "test": "bun test",
-    "inspector": "bunx @modelcontextprotocol/inspector@2.19.0 bun src/index.ts",
-    "migrate": "bun src/migrate.ts"
+    "inspector": "bunx @modelcontextprotocol/inspector@2.19.0 bun src/index.ts"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",

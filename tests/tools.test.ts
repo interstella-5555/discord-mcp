@@ -5,7 +5,6 @@ import { DiscordClient } from "../src/discord.js";
 import { createServer } from "../src/tools.js";
 import { temp, msg } from "./helpers.js";
 
-const original = process.env.DISCORD_STORAGE_KEY;
 let api: DiscordClient, client: Client, requests: URL[];
 const thread = {
   id: "55",
@@ -21,7 +20,6 @@ const content = {
   embeds: [{ fields: [{ name: "a", value: "embedded" }] }],
 };
 beforeEach(async () => {
-  process.env.DISCORD_STORAGE_KEY = "11".repeat(32);
   requests = [];
   api = new DiscordClient(
     "user",
@@ -79,8 +77,6 @@ beforeEach(async () => {
 afterEach(async () => {
   await client.close();
   api.close();
-  if (original === undefined) delete process.env.DISCORD_STORAGE_KEY;
-  else process.env.DISCORD_STORAGE_KEY = original;
 });
 
 async function call(name: string, args: Record<string, unknown> = {}) {
@@ -108,26 +104,10 @@ test("all tools advertise read-only typed results", async () => {
   expect(JSON.stringify(await call("list_dms"))).not.toContain("private");
 });
 
-test("empty Discord content still returns components, embeds and snapshots, searchable locally", async () => {
+test("empty Discord content still returns components, embeds and snapshots", async () => {
   const result = await call("read_messages", { channel_id: "2345" });
   const text = JSON.stringify(result);
   for (const word of ["nestedSecret", "embedded", "forwardedText"]) expect(text).toContain(word);
-  const count = requests.length;
-  const local = await call("search_messages", { source: "local", query: "nestedSecret forwardedText" });
-  expect(local).toMatchObject({ source: "local", scope: "local_archive" });
-  expect(local.messages).toHaveLength(1);
-  expect(local.indexed_messages).toBe(1);
-  const excerpt = await call("search_messages", {
-    source: "local",
-    query: "stedsec",
-    mode: "contains",
-    author_id: "11",
-    compact: true,
-  });
-  expect(excerpt.total_results).toBe(1);
-  const absent = await call("search_messages", { source: "local", query: "absent" });
-  expect(absent.total_results).toBe(0);
-  expect(requests.length).toBe(count);
 });
 
 test("validates inputs before HTTP", async () => {
@@ -144,10 +124,6 @@ test("validates inputs before HTTP", async () => {
     ["search_messages", { guild_id: "1", offset: 9976 }],
     ["search_messages", { source: "local" }],
     ["search_messages", { source: "local", guild_id: "1", query: "private" }],
-    ["search_messages", { source: "local", in_thread: true, query: "private" }],
-    ["search_messages", { source: "local", query: "private", has: "video" }],
-    ["search_messages", { source: "local", query: "private", before: "12345" }],
-    ["search_messages", { source: "local", query: "ab", mode: "contains" }],
     ["list_threads", { channel_id: "1" }],
     ["list_reactions", { channel_id: "1", message_id: "1", emoji: "bad/path" }],
   ] as const) {
@@ -210,22 +186,16 @@ test("member details are optional, only unknown membership falls back", async ()
   expect(await call("get_user_info", { user_id: "13", guild_id: "1" })).toEqual(msg.author);
 });
 
-test("local searches only check identity and never substitute archive hits for a Discord error", async () => {
-  const args = { query: "privateSearch" };
-  const result = await call("search_messages", { ...args, source: "local" });
-  expect(result.total_results).toBe(0);
-  expect(requests.map((r) => r.pathname + r.search)).toEqual(["/api/v10/users/@me"]);
+test("cached reads never substitute for a Discord search or bypass a permission failure", async () => {
   await call("read_messages", { channel_id: "2345" });
   await expect(call("search_messages", { query: "nestedSecret", guild_id: "403" })).rejects.toThrow(
     "HTTP 403",
   );
   expect(requests.at(-1)?.pathname).toBe("/api/v10/guilds/403/messages/search");
-  const cached = await call("search_messages", { query: "nestedSecret", source: "local" });
-  expect(cached.total_results).toBe(1);
   expect(requests).toHaveLength(3);
 });
 
-test("Discord responses expire after one minute and stay searchable locally", async () => {
+test("Discord searches expire after one minute and fetch a fresh response", async () => {
   const args = { guild_id: "1", query: "hiddenMarker" };
   const initial = await call("search_messages", args);
   const start = Date.now();
@@ -235,9 +205,6 @@ test("Discord responses expire after one minute and stay searchable locally", as
     expect(await call("search_messages", { ...args, source: "discord" })).toEqual(initial);
     expect(requests).toHaveLength(3);
     clock.mockReturnValue(start + 61000);
-    const local = await call("search_messages", { source: "local", query: args.query });
-    expect(local.total_results).toBe(1);
-    expect(requests).toHaveLength(3);
     expect(await call("search_messages", args)).toEqual(initial);
     expect(requests).toHaveLength(4);
   } finally {

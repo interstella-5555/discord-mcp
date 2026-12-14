@@ -1,17 +1,8 @@
-import { afterEach, beforeEach, test, expect } from "bun:test";
-import { randomBytes } from "node:crypto";
+import { test, expect } from "bun:test";
 import { DiscordClient, configuration } from "../src/discord.js";
 import { temp, files, msg } from "./helpers.js";
 import { user } from "../src/types.js";
 import { z } from "zod";
-const initial = process.env.DISCORD_STORAGE_KEY;
-beforeEach(() => {
-  process.env.DISCORD_STORAGE_KEY = randomBytes(32).toString("hex");
-});
-afterEach(() => {
-  if (initial === undefined) delete process.env.DISCORD_STORAGE_KEY;
-  else process.env.DISCORD_STORAGE_KEY = initial;
-});
 const signal = new AbortController().signal;
 const me = { username: "privateName", id: "111" };
 const profile = (id: string) => Response.json({ ...me, id });
@@ -30,42 +21,52 @@ test("existing personal installations keep working and bot credentials take prio
   expect(() => configuration({ DISCORD_AUTH_MODE: "wrong" })).toThrow();
 });
 
-test("rotated tokens share verified history, other accounts and invalid tokens cannot read it", async () => {
+test("cache reuse requires a verified matching account and the same token", async () => {
   const dir = temp();
   for (const [token, id, n] of [
-    ["one", "111", 0],
-    ["another", "222", 0],
+    ["one", "111", 2],
+    ["one", "111", 1],
+    ["one", "222", 2],
+    ["rotated", "111", 2],
     ["rotated", "111", 1],
   ] as const) {
-    const c = new DiscordClient("user", token, async () => profile(id), dir, 0);
-    const cache = await c.archive(signal);
-    expect(cache.messageCount()).toBe(n);
-    if (token === "one") cache.set("/messages", [msg], 50000);
+    let calls = 0;
+    const c = new DiscordClient(
+      "user",
+      token,
+      async (url) => {
+        calls++;
+        return url.endsWith("/users/@me") ? profile(id) : Response.json([msg]);
+      },
+      dir,
+      0,
+    );
+    expect(await c.get("/messages", z.array(z.unknown()), signal)).toEqual([msg]);
+    expect(calls).toBe(n);
     c.close();
   }
-  const rejected = new DiscordClient("user", "bad", async () => new Response(null, { status: 401 }), dir, 0);
-  await expect(rejected.archive(signal)).rejects.toThrow("401");
+  const rejected = new DiscordClient("user", "one", async () => new Response(null, { status: 401 }), dir, 0);
+  await expect(rejected.get("/messages", z.array(z.unknown()), signal)).rejects.toThrow("401");
   rejected.close();
   expect(files(dir).includes("privateName")).toBeFalse();
 });
 
-test("same numeric ID has a separate bot archive", async () => {
+test("same numeric ID has a separate bot cache", async () => {
   const dir = temp();
-  const c = new DiscordClient("user", "test", async () => profile("111"), dir, 0);
-  (await c.archive(signal)).set("/messages", [msg], 50000);
-  c.close();
-  const b = new DiscordClient(
-    "bot",
-    "test",
-    async (_, opts) => {
-      expect(new Headers(opts.headers).get("authorization")).toBe("Bot test");
-      return Response.json({ ...me, bot: true });
-    },
-    dir,
-    0,
-  );
-  expect((await b.archive(signal)).messageCount()).toBe(0);
-  b.close();
+  for (const mode of ["user", "bot"] as const) {
+    const c = new DiscordClient(
+      mode,
+      "test",
+      async (url, opts) => {
+        expect(new Headers(opts.headers).get("authorization")).toBe(mode === "bot" ? "Bot test" : "test");
+        return Response.json(url.endsWith("/users/@me") ? { ...me, bot: mode === "bot" } : { mode });
+      },
+      dir,
+      0,
+    );
+    expect(await c.get("/test", z.object({ mode: z.string() }), signal)).toEqual({ mode });
+    c.close();
+  }
 });
 
 test("one request for concurrent identical reads and subsequent cache hits", async () => {
@@ -99,7 +100,7 @@ test("429 respects retry-after even without JSON and succeeds", async () => {
     0,
   );
   const start = Date.now();
-  await c.archive(signal);
+  await c.get("/users/@me", user, signal);
   expect(Date.now() - start).toBeGreaterThanOrEqual(45);
   expect(calls).toBe(2);
   c.close();
@@ -117,7 +118,7 @@ test("three rate-limited attempts produce a sanitized error", async () => {
     temp(),
     0,
   );
-  await expect(c.archive(signal)).rejects.toThrow(/^Discord HTTP 429$/);
+  await expect(c.get("/users/@me", user, signal)).rejects.toThrow(/^Discord HTTP 429$/);
   expect(calls).toBe(3);
   c.close();
 });
@@ -148,7 +149,7 @@ test("queued cancellation stops fetch", async () => {
     temp(),
     80,
   );
-  await c.archive(signal);
+  await c.get("/users/@me", user, signal);
   const ctrl = new AbortController();
   const pending = c.get("/users/111", user, ctrl.signal);
   await Bun.sleep(5);
