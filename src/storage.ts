@@ -5,6 +5,27 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { join } from "node:path";
 import { homedir } from "node:os";
 
+function loadCipher() {
+  if (process.platform !== "darwin" || process.env.DISCORD_SQLCIPHER === "off") return false;
+  const path = [
+    "/opt/homebrew/opt/sqlcipher/lib/libsqlcipher.dylib",
+    "/usr/local/opt/sqlcipher/lib/libsqlcipher.dylib",
+  ].find((p) => existsSync(p));
+  if (!path) return false;
+  if (!Database.setCustomSQLite(path)) throw new Error("Cannot load SQLCipher");
+  const probe = new Database(":memory:");
+  try {
+    if (!probe.query("PRAGMA cipher_version").get()) throw new Error("SQLCipher unavailable");
+    probe.exec("CREATE VIRTUAL TABLE probe USING fts5(body,tokenize=trigram)");
+    return true;
+  } finally {
+    probe.close();
+  }
+}
+
+export const hasCipher = loadCipher();
+export const cipherPath = (path: string) => path + ".cipher";
+
 export type Mode = "bot" | "user";
 
 export function privateDir(path: string) {
@@ -14,11 +35,25 @@ export function privateDir(path: string) {
   return path;
 }
 
-export function database(path: string) {
+export function database(path: string, key?: Buffer) {
+  if (key && (!hasCipher || key.length !== 32)) throw new Error("SQLCipher unavailable");
   if (existsSync(path) && !lstatSync(path).isFile()) throw new Error("Unsafe database");
   const db = new Database(path);
   if (path !== ":memory:") chmodSync(path, 0o600);
-  db.exec("PRAGMA busy_timeout=5000; PRAGMA temp_store=MEMORY");
+  try {
+    if (key) {
+      db.exec(`PRAGMA key = "x'${key.toString("hex")}'"`);
+      if (!db.query("PRAGMA cipher_version").get()) throw new Error("SQLCipher unavailable");
+    }
+    db.exec("PRAGMA busy_timeout=5000; PRAGMA temp_store=MEMORY");
+    if (key) {
+      db.query("SELECT count(*) FROM sqlite_master").get();
+      db.exec("PRAGMA cache_size=-32768");
+    }
+  } catch {
+    db.close();
+    throw new Error("Cannot unlock archive");
+  }
   for (let i = 0; ; i++) {
     try {
       db.exec("PRAGMA journal_mode=WAL");
@@ -65,7 +100,7 @@ export async function accountStorage(
       try {
         key = await secrets.get(options);
         if (key == null) {
-          if (existsSync(path)) throw new Error("Missing storage key");
+          if (existsSync(path) || existsSync(cipherPath(path))) throw new Error("Missing storage key");
           key = randomBytes(32).toString("hex");
           await secrets.set({ ...options, value: key });
           if ((await secrets.get(options)) !== key) throw new Error("Cannot verify storage key");
@@ -77,9 +112,15 @@ export async function accountStorage(
     if (!/^[0-9a-f]{64}$/i.test(key)) throw new Error("Invalid storage key");
     const derive = (purpose: string) =>
       Buffer.from(hkdfSync("sha256", Buffer.from(key, "hex"), account, purpose, 32));
-    return { path, encryption: derive("payload"), index: derive("index") };
+    return { path, cipher: derive("sqlcipher-v1"), encryption: derive("payload"), index: derive("index") };
   } catch (error) {
-    if (!allowTransient || existsSync(path) || process.env.DISCORD_STORAGE_KEY !== undefined) throw error;
+    if (
+      !allowTransient ||
+      existsSync(path) ||
+      existsSync(cipherPath(path)) ||
+      process.env.DISCORD_STORAGE_KEY !== undefined
+    )
+      throw error;
     console.error(
       JSON.stringify({
         event: "storage_unavailable",
@@ -87,6 +128,6 @@ export async function accountStorage(
         hint: "Unlock the system keychain or set DISCORD_STORAGE_KEY to enable persistence.",
       }),
     );
-    return { path: ":memory:", encryption: randomBytes(32), index: randomBytes(32) };
+    return { path: ":memory:", cipher: randomBytes(32), encryption: randomBytes(32), index: randomBytes(32) };
   }
 }

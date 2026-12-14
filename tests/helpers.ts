@@ -19,6 +19,7 @@ export function files(dir: string) {
 export const storage = (dir: string) => ({
   path: join(dir, "test.db"),
   encryption: randomBytes(32),
+  cipher: randomBytes(32),
   index: randomBytes(32),
 });
 export const msg = {

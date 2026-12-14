@@ -106,7 +106,7 @@ export class DiscordClient {
         redirect: "error",
         headers: {
           Authorization: this.mode === "bot" ? "Bot " + this.token : this.token,
-          "User-Agent": "DiscordBot (https://github.com/interstella-5555/discord-mcp, 2.0.0)",
+          "User-Agent": "DiscordBot (https://github.com/interstella-5555/discord-mcp, 2.1.0)",
         },
       });
       const { data, bytes } = await read(response);
@@ -151,7 +151,7 @@ export class DiscordClient {
           this.cache = new Cache(storage);
         } catch {
           throw new PublicError(
-            "Cannot unlock encrypted archive. Check the system keychain or DISCORD_STORAGE_KEY.",
+            "Cannot open encrypted archive. Check the system keychain, DISCORD_STORAGE_KEY and SQLCipher installation.",
           );
         }
       }

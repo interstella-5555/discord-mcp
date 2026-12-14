@@ -33,13 +33,37 @@ Existing users of the GitHub launcher can keep using `bunx --bun github:interste
 | `DISCORD_AUTH_MODE=user` | Explicit legacy user authorization with structured text responses. Requires `DISCORD_TOKEN`. |
 | `DISCORD_STORAGE_KEY` | Optional 64 hexadecimal characters encoding 32 random bytes, supplied through a secret manager in place of OS key storage. |
 
+## Searching messages
+
+Use `search_messages` for a guild search on Discord. Discord searches the history available to the account and returns one page at a time. Identical searches can reuse a response for 60 seconds. The server does not mirror channels, fetch additional pages automatically or run a background sync.
+
+Use `search_local_messages` to look through messages already retrieved by reads, searches, pins or migration. A local miss does not imply a Discord miss. The server checks identity on first use and after five minutes, even for local searches. The local search text never goes to Discord. Each connection owns a Bun process which exits when its client closes.
+
+The local tool uses SQLite FTS5 with weighted relevance, Unicode normalization and a separate trigram index. It searches message text, author names, filenames, embeds, forwarded content and components. It does not read attachment bodies. Page with `limit` and `offset`. The output includes `scope`, `indexed_messages` for the account and `total_results` for the query.
+
+| Input | Effect |
+|---|---|
+| `{"query":"lodz faktura"}` | Both words, including Polish spellings such as Łódź |
+| `{"query":"plan wydania","mode":"phrase"}` | Consecutive words in order |
+| `{"query":"\"plan wydania\" grud*"}` | Phrase plus a word starting with grud |
+| `{"query":"projekt sprzed","mode":"prefix"}` | Both word prefixes |
+| `{"query":"oferta kosztorys","mode":"any"}` | Either word |
+| `{"query":"-408","mode":"contains"}` | Literal fragment of at least three characters |
+| `{"query":"umowa","has":"file","after":"2026-01-01","sort":"newest","compact":true}` | Short excerpts from messages with attachments, newest first |
+
+Additional filters include `channel_id`, `author_id`, `before` and `has` values `link` and `embed`. Dates are UTC, inclusive for after and exclusive for before. Sort by relevance, newest or oldest.
+
 ## Storage and recovery
 
 The first tool call checks the account with Discord. The server rechecks after five minutes. Each account ID and mode gets a separate SQLite archive under `~/.discord-mcp/v2/`. Replacing a Discord token for the same account works with the same archive and storage key. Changing accounts selects another archive.
 
-The server encrypts the latest successful response per request, including the path, and the latest indexed copy of each fetched message with AES-256-GCM. It uses independent keys for encryption and HMAC-SHA-256 search terms. SQLite still reveals sizes, timing, repeated terms and relationships between records. The shared request scheduler stores timing and hashed routing data. Aggregate diagnostics go to stderr. MCP clients receive readable results and may keep their own logs.
+On macOS, install SQLCipher with `brew install sqlcipher` and restart the MCP client. Bun loads the Homebrew library from the standard Apple Silicon or Intel location. The first call creates an account-specific `.db.cipher` file with encrypted database pages, schema, persistent FTS5 indexes and WAL page data. SQLCipher uses a separate derived key. SQLite caches pages on demand. File sizes and access times remain visible.
 
-Keys are generated in the [OS credential store](https://bun.com/docs/runtime/secrets) under service `discord-mcp.v2`, with the database filename stem as the account name. On Linux this requires a working Secret Service. For a new 1.x installation without a usable credential store, compatibility mode warns on stderr and keeps data in memory for that session. An existing encrypted database with a missing key fails closed. Explicit modes and migration require persistent storage.
+When upgrading from 2.0, stop other server instances first. The initial import copies the existing encrypted records and messages in a transaction and builds the indexes. The original `.db` stays in place. Old versions write to that separate file and changes made there after migration are not synchronized. If an encrypted archive already exists, opening it requires SQLCipher. Set `DISCORD_SQLCIPHER=required` to require full database encryption even for new archives.
+
+On other systems or Macs without SQLCipher, the 2.0 storage format remains available. It protects responses and messages with AES-256-GCM and uses HMAC identifiers. The schema, dates and equality of terms remain visible. FTS5 uses memory-only temporary tables built on the first local search in each process. The separate `limits.db` scheduler stores timing and hashed routing information. It contains no messages. Aggregate diagnostics go to stderr. MCP clients receive readable results and may keep their own logs.
+
+Keys are generated in the [OS credential store](https://bun.com/docs/runtime/secrets) under service `discord-mcp.v2`, with the account hash before the .db suffix as the account name. On Linux this requires a working Secret Service. For a new 1.x installation without a usable credential store, compatibility mode warns on stderr and keeps data in memory for that session. An existing encrypted database with a missing key fails closed. Explicit modes and migration require persistent storage.
 
 To back up, close every server process, copy the entire v2 directory and save the matching credential separately in a secure password manager. On macOS, locate the service and matching account in Keychain Access. For recovery, restore the directory and matching keychain entry or supply the same secret through `DISCORD_STORAGE_KEY`. A new key cannot unlock an existing archive. Keep the key and database separate. Encryption protects stored content from someone with only a copy of the files. A process with access to the unlocked keychain can still read it.
 
@@ -65,7 +89,7 @@ The importer verifies the current Discord identity before opening the archive. I
 | `read_messages` | Messages with a single before, after or around cursor |
 | `list_dms` | Conversation list in user mode only |
 | `search_messages` | Discord search with content, author, channel, attachment and date filters |
-| `search_local_messages` | Previously fetched messages matching all supplied whole words, case insensitive, with optional channel filter |
+| `search_local_messages` | Ranked FTS5 search over the partial local archive |
 | `list_threads` | Active threads by guild and parent channel, or public archived threads |
 | `list_pinned_messages` | Pins and pin timestamps |
 | `get_user_info` | User profile with optional server membership |

@@ -1,6 +1,7 @@
 import { test, expect } from "bun:test";
 import { Cache } from "../src/cache.js";
 import { Database } from "bun:sqlite";
+import { database } from "../src/storage.js";
 import { temp, storage, files, msg } from "./helpers.js";
 import { join } from "node:path";
 import { writeFileSync, mkdirSync, statSync, readFileSync } from "node:fs";
@@ -23,7 +24,7 @@ test("disk cache and WAL never receive unencrypted content, path or index terms"
   expect(next.search("hiddenmarker missing", undefined, 5, 0).messages).toHaveLength(0);
   next.close();
   expect(files(dir).includes("hiddenMarker")).toBeFalse();
-  expect(statSync(key.path).mode & 0o777).toBe(0o600);
+  expect(statSync(next.path).mode & 0o777).toBe(0o600);
 });
 
 test("TTL expires responses without removing local history and edits replace terms", () => {
@@ -53,7 +54,7 @@ test("wrong keys and tampering fail closed", () => {
   c.set("p", [msg], 60000);
   c.close();
   expect(() => new Cache({ ...key, encryption: Buffer.alloc(32) })).toThrow("unlock");
-  const db = new Database(key.path);
+  const db = database(c.path, c.encrypted ? key.cipher : undefined);
   db.exec("UPDATE records SET value=randomblob(length(value)) WHERE key!='check'");
   db.close();
   const next = new Cache(key);

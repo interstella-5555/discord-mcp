@@ -113,6 +113,16 @@ test("empty Discord content still returns components, embeds and snapshots, sear
   const count = requests.length;
   const local = await call("search_local_messages", { query: "nestedSecret forwardedText" });
   expect(local.messages).toHaveLength(1);
+  expect(local.indexed_messages).toBe(1);
+  const excerpt = await call("search_local_messages", {
+    query: "stedsec",
+    mode: "contains",
+    author_id: "11",
+    compact: true,
+  });
+  expect(excerpt.total_results).toBe(1);
+  const absent = await call("search_local_messages", { query: "absent" });
+  expect(absent.total_results).toBe(0);
   expect(requests.length).toBe(count);
 });
 
