@@ -115,7 +115,12 @@ export function createServer(client: DiscordClient) {
             content: [
               {
                 type: "text",
-                text: e instanceof PublicError ? e.message : "Discord request or encrypted storage failed",
+                text:
+                  e instanceof ApiError
+                    ? e.feedback()
+                    : e instanceof PublicError
+                      ? e.message
+                      : "Discord request or encrypted storage failed",
               },
             ],
           };

@@ -34,13 +34,43 @@ Existing users of the GitHub launcher can keep using `bunx --bun github:interste
 | Only `DISCORD_TOKEN` | Legacy 1.x compatibility mode. |
 | `DISCORD_AUTH_MODE=user` | Explicit legacy user authorization with structured text responses. Requires `DISCORD_TOKEN`. |
 
+## Remote connections
+
+The Docker image runs `bun --no-env-file src/http.ts` on `PORT` (default 8080). Deploy one replica behind HTTPS, configure `GET /healthz` as its startup probe and set `MCP_API_KEY` to a random secret such as 32 random bytes encoded in hex. Keep the Discord token in the client environment. The service receives it on every request and can read it, so use only a trusted deployment. Keep both headers out of logs, traces and URLs.
+
+Use Streamable HTTP at `https://<your-domain>/mcp`. The HTTP entry point supports the existing personal-account mode with all 11 tools and the original text format. Discord prohibits personal-account automation and may terminate the account. The local stdio entry point continues to support bot accounts.
+
+| Request header | Value |
+|---|---|
+| `Authorization` | `Bearer <MCP_API_KEY>` |
+| `X-Discord-Token` | Raw `DISCORD_TOKEN` |
+
+Claude Code can supply both headers from the environment in a project `.mcp.json` file.
+
+```json
+{
+  "mcpServers": {
+    "discord": {
+      "type": "http",
+      "url": "https://<your-domain>/mcp",
+      "headers": {
+        "Authorization": "Bearer ${MCP_API_KEY}",
+        "X-Discord-Token": "${DISCORD_TOKEN}"
+      }
+    }
+  }
+}
+```
+
+Missing or incorrect MCP credentials return HTTP 403 before the service checks the Discord header or parses the body. An absent or blank Discord header returns HTTP 400. Initialization and tool discovery accept any nonempty Discord token without contacting Discord. Call `get_me` to test the token. Discord errors appear as MCP tool errors, including the upstream HTTP status when available. HTTP 401 from Discord means the token was rejected. HTTP 403 from Discord means the account lacks access.
+
 ## Searching messages
 
-Call `search_messages` with `{"guild_id":"123456789012345678","query":"release"}`. The server requests one page of search results from Discord. It can reuse a matching response for 60 seconds. Use `channel_id` to narrow the search to one channel or thread. The server never mirrors channels, builds a message index, fetches subsequent pages automatically or runs a background sync. Each client connection owns a Bun process that exits when the client closes.
+Call `search_messages` with `{"guild_id":"123456789012345678","query":"release"}`. The server requests one page of search results from Discord. It can reuse a matching response for 60 seconds. Use `channel_id` to narrow the search to one channel or thread. The server never mirrors channels, builds a message index, fetches subsequent pages automatically or runs a background sync. Each stdio connection owns a Bun process that exits when the client closes.
 
 ## Storage
 
-The server verifies the Discord account on first use and rechecks after five minutes. It stores validated responses in `~/.discord-mcp/v2/<account-hash>.cache.db`. The filename depends on the account ID and authorization mode. Old data files are never imported.
+The stdio server verifies the Discord account on first use and rechecks after five minutes. HTTP creates a separate Discord client per request and rechecks the account before reading cached data. The server stores validated responses in `~/.discord-mcp/v2/<account-hash>.cache.db`. The filename depends on the account ID and authorization mode. Old data files are never imported.
 
 The server derives separate keys for response encryption and request lookup from the Discord token using [HKDF-SHA-256](https://www.rfc-editor.org/rfc/rfc5869.html). It stores an HMAC-SHA-256 digest of the request path and parameters, and encrypts the response with [AES-256-GCM](https://csrc.nist.gov/pubs/sp/800/38/d/final). Each write uses a fresh random nonce and authenticates the lookup digest and expiry time. The token and derived keys stay out of SQLite. The database schema, entry sizes, expiry times and repeated request patterns are visible. Anyone with the token and database can derive the same keys.
 

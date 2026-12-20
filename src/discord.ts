@@ -15,6 +15,20 @@ export class ApiError extends PublicError {
   ) {
     super("Discord HTTP " + status + (code === undefined ? "" : " (code " + code + ")"));
   }
+
+  feedback() {
+    let hint = "Check your request and try again.";
+    if (this.status === 401)
+      hint =
+        "Discord rejected the token. Check X-Discord-Token (HTTP) or your local Discord token (stdio). Replace it if expired.";
+    else if (this.status === 403)
+      hint = "Discord denied access. Check server membership and channel permissions.";
+    else if (this.status === 404)
+      hint = "Discord could not find this resource. Check the ID and your access.";
+    else if (this.status === 429) hint = "Discord rate limit reached. Wait before retrying.";
+    else if (this.status >= 500) hint = "Discord is temporarily unavailable. Retry later.";
+    return this.message + ". " + hint;
+  }
 }
 
 export function configuration(env: NodeJS.ProcessEnv = process.env) {
@@ -100,16 +114,24 @@ export class DiscordClient {
     for (let attempt = 0; attempt < 3; attempt++) {
       const delay = await this.throttle.wait(path, signal);
       signal.throwIfAborted();
-      const response = await this.transport("https://discord.com/api/v10" + path, {
-        method: "GET",
-        signal,
-        redirect: "error",
-        headers: {
-          Authorization: this.mode === "bot" ? "Bot " + this.token : this.token,
-          "User-Agent": "DiscordBot (https://github.com/interstella-5555/discord-mcp, 3.0.0)",
-        },
-      });
-      const { data, bytes } = await read(response);
+      let response, body;
+      try {
+        response = await this.transport("https://discord.com/api/v10" + path, {
+          method: "GET",
+          signal,
+          redirect: "error",
+          headers: {
+            Authorization: this.mode === "bot" ? "Bot " + this.token : this.token,
+            "User-Agent": "DiscordBot (https://github.com/interstella-5555/discord-mcp, 3.0.0)",
+          },
+        });
+        body = await read(response);
+      } catch (error) {
+        signal.throwIfAborted();
+        if (error instanceof PublicError) throw error;
+        throw new PublicError("Could not reach Discord. Check connectivity and retry later.");
+      }
+      const { data, bytes } = body;
       signal.throwIfAborted();
       const { headers, status } = response;
       this.logger.response(status, bytes, delay);
